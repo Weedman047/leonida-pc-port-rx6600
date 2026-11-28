@@ -49,6 +49,11 @@ fn main() -> Result<()> {
 }
 
 fn workspace_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.join(".victory-root").is_file()
+    {
+        return cwd;
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask lives in the workspace")
