@@ -116,6 +116,35 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
+/// Frames between full write-watch scans when exact descriptor marks are active
+/// (`VICTORY_PORT_DESCRIPTORS_EVERY=<frames>`, 16 if not given; `0` or `1`: every sync).
+fn ask_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_PORT_DESCRIPTORS_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(16u64)
+    })
+}
+
+static LAST_ASKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the write watch of the marked heap should be polled on this sync round.
+/// Always true on the first sync and once every `VICTORY_PORT_DESCRIPTORS_EVERY` frames.
+pub(crate) fn ask_due(frame: u64) -> bool {
+    let every = ask_every();
+    if every <= 1 {
+        return true;
+    }
+    let last = LAST_ASKED_FRAME.load(Relaxed);
+    if last == u64::MAX || frame >= last.saturating_add(every) {
+        LAST_ASKED_FRAME.store(frame, Relaxed);
+        return true;
+    }
+    false
+}
+
 fn drain(start: usize, slots: &[AtomicU8], chunks: &[AtomicU8]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (chunk, dirty) in chunks.iter().enumerate() {

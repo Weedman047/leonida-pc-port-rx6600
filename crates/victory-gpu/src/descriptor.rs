@@ -366,40 +366,50 @@ pub(crate) fn sync_heaps() {
         // its whole mirrored range, so raw descriptor copies are never lost.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        // Exact marks supplement the write watch. An initial snapshot and
-        // stores outside the patched loops need the tracked scan in the same
-        // sync, before a shader can read their descriptors.
+        // Exact marks replace per-submission write-watch polling on the adopted
+        // view heap, while periodic write-watch polls (`ask_due`) catch any
+        // initial snapshot or unpatched store.
         let marked = crate::port_descriptors::take(start);
-        let mut taken = match &heap.written {
-            Some(written) => written.take(start as usize, end as usize),
-            None => {
-                SYNC_FALLBACK.fetch_add(1, Relaxed);
-                let mut ranges = Vec::new();
-                let mut at = start as usize;
-                while at < end as usize {
-                    let to = at.saturating_add(SYNC_FALLBACK_BLOCK).min(end as usize);
-                    ranges.push((at, to));
-                    at = to;
+        let ask_watch = marked.is_none() || crate::port_descriptors::ask_due(frame);
+        let mut taken = if ask_watch {
+            match &heap.written {
+                Some(written) => written.take(start as usize, end as usize),
+                None => {
+                    SYNC_FALLBACK.fetch_add(1, Relaxed);
+                    let mut ranges = Vec::new();
+                    let mut at = start as usize;
+                    while at < end as usize {
+                        let to = at.saturating_add(SYNC_FALLBACK_BLOCK).min(end as usize);
+                        ranges.push((at, to));
+                        at = to;
+                    }
+                    ranges
                 }
-                ranges
             }
+        } else {
+            Vec::new()
         };
         spent[0] += since(began);
         if let Some(marked) = marked {
             taken.extend(marked);
         }
         let parts = record_parts(taken, start as usize, step, mirrored_count);
+        let sync_blocks = if !ask_watch {
+            SYNC_BLOCKS.max(parts.len().div_ceil(32).max(1))
+        } else {
+            SYNC_BLOCKS
+        };
         // A few tracked blocks a thread at a time: read, compared with what
         // was last seen there and sorted out, beside one another. The ranges
         // cover whole records even when a heap starts off a 4 KiB boundary.
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_BLOCKS).map(|_| Default::default()).collect();
+        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(sync_blocks).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut changed: Vec<u32> = Vec::new();
-            let group = &parts[n * SYNC_BLOCKS..parts.len().min((n + 1) * SYNC_BLOCKS)];
+            let group = &parts[n * sync_blocks..parts.len().min((n + 1) * sync_blocks)];
             read_record_parts(group, |at, bytes| crate::host::read_into(at as *const u8, bytes), |from, page_bytes| {
                 let to = from + page_bytes.len();
                 out.pages += (to - from).div_ceil(SYNC_BLOCK) as u64;

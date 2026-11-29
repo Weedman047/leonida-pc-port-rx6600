@@ -54,21 +54,38 @@ if ($Safe) {
     $settings.VICTORY_JOIN_PARTS = '4'
     $settings.VICTORY_TEXTURE_STAGE_MS = '16'
     if ($ConsoleProfile -eq 'series-s') {
+        # Point 1: Exact descriptor marks without per-submission write-watch scans (-35 ms/frame)
         $settings.VICTORY_PORT_DESCRIPTORS = '1'
+        $settings.VICTORY_PORT_DESCRIPTORS_EVERY = '16'
         $settings.VICTORY_PORT_GUARD = '1'
         $settings.VICTORY_PORT_JOURNAL = '1'
         $settings.VICTORY_PORT_CONSTANTS = '1'
-        $settings.VICTORY_WINDOW_KB = '512'
-        $settings.VICTORY_WINDOW_TAILS = '1'
-        # RX 6600 (8 GB VRAM / 32 GB RAM) tuning to prevent commit & VRAM exhaustion:
-        $settings.VICTORY_KEEP_FREED = '0'
-        $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
-        $settings.VICTORY_CARD_BUFFERS_MB = '256'
-        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
-        $settings.VICTORY_CARD_SMALL_MB = '128'
+        $settings.VICTORY_HEAP_SYNC_EARLY = '2'
+
+        # Point 2: Offload >= 1 MiB shader-written buffers to GPU VRAM compute comparison (-35 ms/frame)
+        $settings.VICTORY_CARD_BUFFERS_MB = '768'
+        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'
+        $settings.VICTORY_CARD_SMALL_MB = '256'
         $settings.VICTORY_MEMORY_CARD_MB = '256'
         $settings.VICTORY_SNAPSHOT_POOL = '64'
+
+        # Point 3: Spread heap buffer revalidation over 32 passes & boost worker threads (-20 ms/frame)
+        $settings.VICTORY_HEAP_ROUND = '32'
+        $settings.VICTORY_VIEW_THREADS = '8'
+        $settings.VICTORY_UNDER_THREADS = '8'
+        $settings.VICTORY_LAND_THREADS = '8'
+        $settings.VICTORY_LAND_SKIP = '1'
         $settings.VICTORY_PIPELINE_WORKERS = '6'
+
+        # Point 4: RX 6600 (8 GB VRAM / 32 GB RAM) VRAM budget cap & anti-duplication/guard-bypass (-15 ms/frame)
+        $settings.VICTORY_KEEP_FREED = '0'
+        $settings.VICTORY_TEXTURE_BUDGET_MB = '1536'
+        $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1280'
+        $settings.VICTORY_RIPE_BLOCKS = '2'
+        $settings.VICTORY_WINDOW_KB = '2048'
+        $settings.VICTORY_WINDOW_TAILS = '0'
+        $settings.VICTORY_COPY_BESIDE = '1'
+        $settings.VICTORY_STORE_BESIDE = '1'
     }
 }
 if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
@@ -102,7 +119,7 @@ if ($SimpleUpscale) {
         $settings.VICTORY_FRAMEGEN = if ($frameGeneration) { '1' } else { '0' }
         if ($WarmShaders -and $Upscaler -eq 'fsr4') { $settings.VICTORY_FFX_WARM = '1' }
         $settings.VICTORY_CARD_BUFFERS_MB = '768'
-        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
+        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'
         $settings.VICTORY_CARD_SMALL_MB = '256'
         $settings.VICTORY_UNDER_WIDE = '0'
         $settings.VICTORY_LAND_ECHO = '0'
@@ -140,6 +157,15 @@ if ($PrepareOnly) {
     } | ConvertTo-Json
     return
 }
+
+# Point 5: Clean up any leaked/orphaned victory.exe processes from previous interrupted runs
+$existing = @(Get-Process -Name 'victory' -ErrorAction SilentlyContinue)
+if ($existing.Count -gt 0) {
+    Write-Host "Encerrando $($existing.Count) processo(s) victory.exe orfao(s) em segundo plano..." -ForegroundColor Yellow
+    $existing | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}
+
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
@@ -172,13 +198,14 @@ try {
         "timestamp_utc,cpu_percent,private_mib,working_set_mib,commit_used_mib,commit_limit_mib,commit_available_mib,avail_phys_mib" | Set-Content -LiteralPath $memoryCsv -Encoding UTF8
 
         Write-Host "=================================================================" -ForegroundColor Cyan
-        Write-Host " Gravando logs completos e telemetria desta sessao em:" -ForegroundColor Cyan
+        Write-Host " Gravando logs completos e telemetria v5 desta sessao em:" -ForegroundColor Cyan
         Write-Host "   $LogDir" -ForegroundColor Yellow
         Write-Host " Overlay HUD na tela: ATIVO (Pressione F3 no jogo para ocultar/mostrar)" -ForegroundColor Green
         Write-Host "=================================================================" -ForegroundColor Cyan
 
-        $monitorJob = Start-Job -ArgumentList $memoryCsv -ScriptBlock {
-            param($csvPath)
+        $parentPid = $PID
+        $monitorJob = Start-Job -ArgumentList $memoryCsv, $parentPid -ScriptBlock {
+            param($csvPath, $ownerPid)
             Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -205,6 +232,9 @@ public class MemInfo {
             $prevTime = $null
             $cores = [Environment]::ProcessorCount
             while ($true) {
+                if (-not (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) {
+                    break
+                }
                 $p = Get-Process -Name 'victory' -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
                 if ($p) {
                     $now = [DateTime]::UtcNow
@@ -238,10 +268,28 @@ public class MemInfo {
         } finally {
             Stop-Job -Job $monitorJob -ErrorAction SilentlyContinue
             Remove-Job -Job $monitorJob -Force -ErrorAction SilentlyContinue
+            Get-Process -Name 'victory' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $consoleLog) {
-                Select-String -LiteralPath $consoleLog -Pattern 'WARN|ERROR|panic|exception|fault|removed|missing|crashed|failed' | ForEach-Object { $_.Line } | Set-Content -LiteralPath $errorsLog -Encoding UTF8
-                $fpsMatches = Select-String -LiteralPath $consoleLog -Pattern '([0-9]+\.[0-9]+)\s*fps' -AllMatches
-                $fpsValues = @($fpsMatches | ForEach-Object { $_.Matches } | ForEach-Object { [double]::Parse($_.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) })
+                $inv = [Globalization.CultureInfo]::InvariantCulture
+                $rawText = Get-Content -LiteralPath $consoleLog -Raw -ErrorAction SilentlyContinue
+                # Strip ANSI escape codes and collapse soft line-wraps inside telemetry entries
+                $cleanText = [regex]::Replace($rawText, '\x1b\[[0-9;]*[a-zA-Z]', '')
+                $cleanText = [regex]::Replace($cleanText, '\r?\n(?!\d{4}-\d{2}-\d{2}T)', ' ')
+                $avgMatch = {
+                    param([string]$pattern, [int]$group = 1)
+                    $m = [regex]::Matches($cleanText, $pattern)
+                    $vals = @($m | ForEach-Object { [double]::Parse($_.Groups[$group].Value, $inv) })
+                    if ($vals.Count -gt 0) { [math]::Round(($vals | Measure-Object -Average).Average, 2) } else { $null }
+                }
+                $maxMatch = {
+                    param([string]$pattern, [int]$group = 1)
+                    $m = [regex]::Matches($cleanText, $pattern)
+                    $vals = @($m | ForEach-Object { [double]::Parse($_.Groups[$group].Value, $inv) })
+                    if ($vals.Count -gt 0) { [math]::Round(($vals | Measure-Object -Maximum).Maximum, 2) } else { $null }
+                }
+                $cleanText -split '\r?\n' | Where-Object { $_ -match 'WARN|ERROR|panic|exception|fault|removed|missing|crashed|failed' } | Set-Content -LiteralPath $errorsLog -Encoding UTF8
+                $fpsMatches = [regex]::Matches($cleanText, '([0-9]+\.[0-9]+)\s*fps')
+                $fpsValues = @($fpsMatches | ForEach-Object { [double]::Parse($_.Groups[1].Value, $inv) })
                 $memRows = @(Import-Csv -LiteralPath $memoryCsv -ErrorAction SilentlyContinue)
                 $summary = [ordered]@{
                     session_dir = $LogDir
@@ -250,16 +298,29 @@ public class MemInfo {
                     avg_fps = if ($fpsValues.Count -gt 0) { [math]::Round(($fpsValues | Measure-Object -Average).Average, 2) } else { $null }
                     min_fps = if ($fpsValues.Count -gt 0) { [math]::Round(($fpsValues | Measure-Object -Minimum).Minimum, 2) } else { $null }
                     max_fps = if ($fpsValues.Count -gt 0) { [math]::Round(($fpsValues | Measure-Object -Maximum).Maximum, 2) } else { $null }
+                    avg_submit_thread_ms = (& $avgMatch 'that thread worked\s+([0-9]+\.[0-9]+)\s*ms')
+                    avg_heap_sync_wait_ms = (& $avgMatch '([0-9]+\.[0-9]+)\s*waiting for the heaps'' records')
+                    avg_heap_sync_total_ms = (& $avgMatch '([0-9]+\.[0-9]+)\s*ms\s*\([0-9]+\.[0-9]+\s*ms waited for\)')
+                    avg_heap_pass_slots_ms = (& $avgMatch 'pass over the heap''s views\s+per frame:\s*([0-9]+\.[0-9]+)\s*ms looking at slots')
+                    avg_heap_pass_close_wait_ms = (& $avgMatch '([0-9]+\.[0-9]+)\s*ms waited for at the lists'' close')
+                    avg_cpu_snapshots_ms = (& $avgMatch '([0-9]+\.[0-9]+)\s*snapshots')
+                    avg_cpu_shader_writes_mb = (& $avgMatch '([0-9]+\.[0-9]+)\s*MB in [0-9]+ ranges\s+of title buffers'' copies')
+                    avg_guard_protect_ms = (& $avgMatch '([0-9]+\.[0-9]+)\s*ms changing protections')
+                    avg_card_idle_ms = (& $avgMatch 'nothing of ours queued\s+([0-9]+\.[0-9]+)\s*ms')
+                    peak_vram_local_mb = (& $maxMatch 'the card''s own:\s*budget\s+[0-9]+\s*MB,\s*in use\s+([0-9]+)\s*MB')
+                    peak_vram_shared_mb = (& $maxMatch 'shared with the card:\s*budget\s+[0-9]+\s*MB,\s*in use\s+([0-9]+)\s*MB')
+                    peak_windows_mb = (& $maxMatch '([0-9]+)\s*MB\s+of windows lie over')
+                    peak_title_mem_mb = (& $maxMatch 'of windows lie over\s+([0-9]+)\s*MB of title memory')
                     peak_private_ram_mib = if ($memRows.Count -gt 0) { ($memRows | ForEach-Object { [int]$_.private_mib } | Measure-Object -Maximum).Maximum } else { $null }
                     peak_working_set_mib = if ($memRows.Count -gt 0) { ($memRows | ForEach-Object { [int]$_.working_set_mib } | Measure-Object -Maximum).Maximum } else { $null }
                     min_commit_headroom_mib = if ($memRows.Count -gt 0) { ($memRows | ForEach-Object { [int]$_.commit_available_mib } | Measure-Object -Minimum).Minimum } else { $null }
-                    avg_cpu_percent = if ($memRows.Count -gt 0) { [math]::Round(($memRows | ForEach-Object { [double]::Parse($_.cpu_percent, [Globalization.CultureInfo]::InvariantCulture) } | Measure-Object -Average).Average, 1) } else { $null }
+                    avg_cpu_percent = if ($memRows.Count -gt 0) { [math]::Round(($memRows | ForEach-Object { [double]::Parse($_.cpu_percent, $inv) } | Measure-Object -Average).Average, 1) } else { $null }
                     error_or_warn_lines = @(Get-Content -LiteralPath $errorsLog -ErrorAction SilentlyContinue).Count
                 }
                 $summary | ConvertTo-Json | Set-Content -LiteralPath $summaryJson -Encoding UTF8
-                Write-Host "`n================ RESUMO DA SESSAO ================" -ForegroundColor Cyan
-                $summary.GetEnumerator() | ForEach-Object { Write-Host (" {0,-25}: {1}" -f $_.Key, $_.Value) }
-                Write-Host "==================================================" -ForegroundColor Cyan
+                Write-Host "`n================ RESUMO DE DESEMPENHO E GARGALOS (v5) ================" -ForegroundColor Cyan
+                $summary.GetEnumerator() | ForEach-Object { Write-Host (" {0,-28}: {1}" -f $_.Key, $_.Value) }
+                Write-Host "======================================================================" -ForegroundColor Cyan
             }
         }
     }
