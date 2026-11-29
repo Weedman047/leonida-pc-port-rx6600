@@ -179,6 +179,12 @@ fn sync_on() -> bool {
 /// before the lists go to the queue, and nothing of the preparing looks at
 /// them (what a draw reads through a table it made itself, when recorded).
 #[cfg(windows)]
+fn sync_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
 fn sync_aside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
@@ -405,32 +411,15 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
+        let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(sync_blocks).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut changed: Vec<u32> = Vec::new();
+            let mut bits: Vec<u64> = Vec::new();
             let group = &parts[n * sync_blocks..parts.len().min((n + 1) * sync_blocks)];
-            read_record_parts(group, |at, bytes| crate::host::read_into(at as *const u8, bytes), |from, page_bytes| {
-                let to = from + page_bytes.len();
-                out.pages += (to - from).div_ceil(SYNC_BLOCK) as u64;
-                out.views += u64::from(crate::watch::guarded(from, to));
-                out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
-                    return;
-                };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                out.looked += count;
-                // Only the records that are not the ones last seen
-                // there (`host::Copied::changes`).
-                changed.clear();
-                // SAFETY: the parts are ranges of the heap apart from one
-                // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                for &index in &changed {
+            let mut classify = |first: u64, records: &[u8], changed: &[u32]| {
+                for &index in changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -472,7 +461,70 @@ pub(crate) fn sync_heaps() {
                         2
                     }] += 1;
                 }
-            });
+            };
+            if in_place {
+                for &(from, to) in group {
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                    let lead = (start + first * step) as usize;
+                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                    if count == 0 {
+                        continue;
+                    }
+                    changed.clear();
+                    // SAFETY: disjoint ranges of the heap; `safecopy::changed` catches unmapped pages cleanly.
+                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    out.pages += (to - from).div_ceil(SYNC_BLOCK) as u64;
+                    if ask_watch {
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
+                    out.bytes += (to - from) as u64;
+                    out.looked += count;
+                    // SAFETY: this part's records alone, which nothing else writes meanwhile.
+                    let records = unsafe { copied.seen(first as u32, count as usize) };
+                    classify(first, records, &changed);
+                    if !whole && to - lead > SYNC_BLOCK {
+                        let mut page = (lead & !(SYNC_BLOCK - 1)).saturating_add(SYNC_BLOCK);
+                        while page < to {
+                            let sub_to = page.saturating_add(SYNC_BLOCK).min(to);
+                            let sub_slots = changed_slots(page, sub_to, start as usize, step, mirrored_count);
+                            let sub_first = ((page - start as usize) as u64).div_ceil(step).max(sub_slots.start);
+                            let sub_lead = (start + sub_first * step) as usize;
+                            let sub_count = (sub_to.saturating_sub(sub_lead) as u64 / step).min(sub_slots.end.saturating_sub(sub_first));
+                            if sub_count > 0 {
+                                changed.clear();
+                                // SAFETY: within this thread's range, retrying page-by-page past a hole.
+                                unsafe { copied.changes_in_place(sub_first as u32, sub_lead as *const u8, sub_count as usize, &mut bits, &mut changed) };
+                                // SAFETY: as above.
+                                let sub_records = unsafe { copied.seen(sub_first as u32, sub_count as usize) };
+                                classify(sub_first, sub_records, &changed);
+                            }
+                            page = sub_to;
+                        }
+                    }
+                }
+            } else {
+                read_record_parts(group, |at, bytes| crate::host::read_into(at as *const u8, bytes), |from, page_bytes| {
+                    let to = from + page_bytes.len();
+                    out.pages += (to - from).div_ceil(SYNC_BLOCK) as u64;
+                    if ask_watch {
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
+                    out.bytes += (to - from) as u64;
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                    let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
+                        return;
+                    };
+                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                    out.looked += count;
+                    changed.clear();
+                    // SAFETY: the parts are ranges of the heap apart from one
+                    // another, and only records that lie whole in one are its.
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    classify(first, records, &changed);
+                });
+            }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);

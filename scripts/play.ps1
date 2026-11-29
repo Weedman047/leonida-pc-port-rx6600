@@ -71,21 +71,24 @@ if ($Safe) {
 
         # Point 3: Spread heap buffer revalidation over 32 passes & boost worker threads (-20 ms/frame)
         $settings.VICTORY_HEAP_ROUND = '32'
-        $settings.VICTORY_VIEW_THREADS = '8'
-        $settings.VICTORY_UNDER_THREADS = '8'
-        $settings.VICTORY_LAND_THREADS = '8'
+        $settings.VICTORY_VIEW_THREADS = '6'
+        $settings.VICTORY_UNDER_THREADS = '6'
+        $settings.VICTORY_LAND_THREADS = '6'
         $settings.VICTORY_LAND_SKIP = '1'
-        $settings.VICTORY_PIPELINE_WORKERS = '6'
+        $settings.VICTORY_PIPELINE_WORKERS = '4'
 
-        # Point 4: RX 6600 (8 GB VRAM / 32 GB RAM) VRAM budget cap & anti-duplication/guard-bypass (-15 ms/frame)
-        $settings.VICTORY_KEEP_FREED = '0'
-        $settings.VICTORY_TEXTURE_BUDGET_MB = '1536'
-        $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1280'
-        $settings.VICTORY_RIPE_BLOCKS = '2'
-        $settings.VICTORY_WINDOW_KB = '2048'
-        $settings.VICTORY_WINDOW_TAILS = '0'
+        # Point 4 (v5 fix): sem teto de texturas (causava ghosting granulado e 3 fps ao girar a camera)
+        # VICTORY_TEXTURE_BUDGET_MB / KEEP_FREED=0 / RIPE_BLOCKS=2 removidos de proposito
+        $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
+        $settings.VICTORY_WINDOW_KB = '512'
+        $settings.VICTORY_WINDOW_TAILS = '1'
         $settings.VICTORY_COPY_BESIDE = '1'
         $settings.VICTORY_STORE_BESIDE = '1'
+
+        # Point 6 (v5 fix): fill de upload esperava 94 ms/frame por uma copia "no lugar"
+        $settings.VICTORY_PLACED_ORDER = '1'
+        # Leitura AVX2 in-place dos registros do heap (antes 90-155 ms/frame)
+        $settings.VICTORY_SYNC_IN_PLACE = '1'
     }
 }
 if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
